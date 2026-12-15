@@ -2,7 +2,7 @@
  * Runtime checks over actual tool executions. These complement the static
  * rules in ./rules by judging what a tool returns, not just what it declares.
  */
-import type { Finding, Severity } from "./types.js";
+import type { Finding, JsonSchema, Severity } from "./types.js";
 import type { ArgumentKind } from "./generate.js";
 import { walk } from "./rules/helpers.js";
 import { scanValue } from "./injection.js";
@@ -23,6 +23,8 @@ export interface SmokeRun {
    * from a missing one.
    */
   annotations?: Record<string, unknown> | null;
+  /** The tool's declared outputSchema, when present; used to check the returned value. */
+  outputSchema?: JsonSchema | null;
   /** The page URL after the call, when the runner saw it change during the call. */
   navigatedTo?: string;
   /**
@@ -100,6 +102,10 @@ export const SMOKE_RULES = {
     severity: "error" as Severity,
     description:
       "Result text reads as an instruction to the agent, but the tool does not declare untrustedContentHint, so no client can tell it apart from the page's own words.",
+  },
+  "result-output-schema-mismatch": {
+    severity: "error" as Severity,
+    description: "Tool returned a value that does not match its declared outputSchema.",
   },
 } as const;
 
@@ -302,7 +308,176 @@ export function judgeRun(run: SmokeRun, budgets: SmokeBudgets = {}): Finding[] {
       ),
     );
 
+  if (run.outputSchema && typeof run.outputSchema === "object" && !Array.isArray(run.outputSchema)) {
+    const value = unwrapOutputForSchema(run.result, run.outputSchema);
+    const mismatch = validateAgainstSchema(value, run.outputSchema, "");
+    if (mismatch) {
+      out.push(
+        make(
+          "result-output-schema-mismatch",
+          run,
+          `${where} does not match outputSchema: ${mismatch}.`,
+          "Keep execute() aligned with outputSchema so clients that validate tool outputs do not reject the result.",
+        ),
+      );
+    }
+  }
+
   return out;
+}
+
+function unwrapOutputForSchema(result: unknown, schema: JsonSchema): unknown {
+  if (!isContentResult(result)) return result;
+  const structured = (result as { structuredContent?: unknown }).structuredContent;
+  if (structured !== undefined) return structured;
+  if (result.content.length === 1 && result.content[0].type === "text" && typeof result.content[0].text === "string") {
+    const text = result.content[0].text;
+    const expectsString = schema.type === "string" || (Array.isArray(schema.type) && schema.type.includes("string"));
+    if (expectsString) return text;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return result;
+    }
+  }
+  return result;
+}
+
+function jsonTypeOf(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+function matchesType(value: unknown, expected: string): boolean {
+  if (expected === "integer") return typeof value === "number" && Number.isInteger(value);
+  if (expected === "number") return typeof value === "number" && Number.isFinite(value);
+  return jsonTypeOf(value) === expected;
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, i) => deepEqual(item, b[i]));
+  }
+  if (typeof a === "object" && typeof b === "object") {
+    const ka = Object.keys(a as object);
+    const kb = Object.keys(b as object);
+    if (ka.length !== kb.length) return false;
+    return ka.every((k) => Object.hasOwn(b as object, k) && deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+  }
+  return false;
+}
+
+function validateAgainstSchema(value: unknown, schema: JsonSchema | boolean, path: string): string | undefined {
+  const where = path || "/";
+  if (schema === false) return `${where} is disallowed by false schema`;
+  if (schema === true || !schema || typeof schema !== "object" || Array.isArray(schema)) return undefined;
+
+  if (Object.hasOwn(schema, "const") && !deepEqual(value, schema.const)) {
+    return `${where} does not match declared const`;
+  }
+
+  if (Array.isArray(schema.enum) && !schema.enum.some((item) => deepEqual(value, item))) {
+    return `${where} value is not in declared enum`;
+  }
+
+  if (schema.type !== undefined) {
+    const allowed = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (allowed.every((t) => typeof t === "string") && !allowed.some((t) => matchesType(value, t as string))) {
+      return `${where} expected ${allowed.join(" | ")}, got ${jsonTypeOf(value)}`;
+    }
+  }
+
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (typeof schema.minimum === "number" && value < schema.minimum) return `${where} is below minimum ${schema.minimum}`;
+    if (typeof schema.maximum === "number" && value > schema.maximum) return `${where} exceeds maximum ${schema.maximum}`;
+    if (typeof schema.exclusiveMinimum === "number" && value <= schema.exclusiveMinimum) return `${where} must be greater than ${schema.exclusiveMinimum}`;
+    if (typeof schema.exclusiveMaximum === "number" && value >= schema.exclusiveMaximum) return `${where} must be less than ${schema.exclusiveMaximum}`;
+  }
+
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) return `${where} is shorter than minLength ${schema.minLength}`;
+    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) return `${where} exceeds maxLength ${schema.maxLength}`;
+  }
+
+  if (Array.isArray(schema.allOf)) {
+    for (const sub of schema.allOf) {
+      const err = validateAgainstSchema(value, sub as JsonSchema | boolean, path);
+      if (err) return err;
+    }
+  }
+
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length) {
+    if (!schema.anyOf.some((sub) => !validateAgainstSchema(value, sub as JsonSchema | boolean, path))) {
+      return `${where} did not match any branch of anyOf`;
+    }
+  }
+
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length) {
+    const matched = schema.oneOf.filter((sub) => !validateAgainstSchema(value, sub as JsonSchema | boolean, path)).length;
+    if (matched !== 1) return `${where} matched ${matched} branches of oneOf (expected 1)`;
+  }
+
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(schema.required)) {
+      for (const key of schema.required) {
+        if (typeof key === "string" && !Object.hasOwn(obj, key)) {
+          return `${where} missing required property "${key}"`;
+        }
+      }
+    }
+    const props =
+      schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+        ? (schema.properties as Record<string, JsonSchema | boolean>)
+        : undefined;
+    const patterns: Array<[RegExp, JsonSchema | boolean]> = [];
+    if (schema.patternProperties && typeof schema.patternProperties === "object" && !Array.isArray(schema.patternProperties)) {
+      for (const [pattern, patSchema] of Object.entries(schema.patternProperties as Record<string, JsonSchema | boolean>)) {
+        try {
+          patterns.push([new RegExp(pattern), patSchema]);
+        } catch {
+          /* ignore invalid regex */
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      let matched = false;
+      if (props && Object.hasOwn(props, k)) {
+        matched = true;
+        const err = validateAgainstSchema(v, props[k], `${path}/${k}`);
+        if (err) return err;
+      }
+      for (const [re, patSchema] of patterns) {
+        if (!re.test(k)) continue;
+        matched = true;
+        const err = validateAgainstSchema(v, patSchema, `${path}/${k}`);
+        if (err) return err;
+      }
+      if (!matched && schema.additionalProperties === false) {
+        return `${where} has unexpected property "${k}"`;
+      }
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) return `${where} has fewer than minItems ${schema.minItems}`;
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) return `${where} exceeds maxItems ${schema.maxItems}`;
+    if (
+      schema.items !== undefined &&
+      (typeof schema.items === "boolean" || (typeof schema.items === "object" && schema.items !== null && !Array.isArray(schema.items)))
+    ) {
+      for (let i = 0; i < value.length; i++) {
+        const err = validateAgainstSchema(value[i], schema.items as JsonSchema | boolean, `${path}/${i}`);
+        if (err) return err;
+      }
+    }
+  }
+
+  return undefined;
 }
 
 export function judgeRuns(runs: SmokeRun[], budgets: SmokeBudgets = {}): SmokeReport {

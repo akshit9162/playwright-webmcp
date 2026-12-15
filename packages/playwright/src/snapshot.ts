@@ -22,6 +22,7 @@ export function toolFromRegistry(tool: CdpTool, origin: string): Omit<ToolSnapsh
     name: tool.name,
     description: tool.description,
     inputSchema: tool.inputSchema ?? null,
+    ...(tool.outputSchema != null ? { outputSchema: tool.outputSchema } : {}),
     annotations: normalizeCdpAnnotations(tool.annotations, declarative),
     origin,
     source: declarative ? "declarative" : "imperative",
@@ -142,11 +143,13 @@ export async function collectSnapshot(page: Page, cdp: CdpCollector | undefined)
       const frameTools = indexed.byFrameIndex[tool.frame];
       const frameId = indexed.frameIds[tool.frame];
       // Only fall back to cross-frame name lookup when this Playwright frame has no mapped CDP frame id.
-      const native = frameTools.find((c) => c.name === tool.name) ?? (frameId === undefined ? cdp.find(tool.name) : undefined);
+      const frameMatch = frameTools.find((c) => c.name === tool.name);
+      const native = frameMatch ?? (frameId === undefined ? cdp.find(tool.name) : undefined);
       if (!native) continue;
       const declarative = native.backendNodeId !== undefined;
       if (native.location) tool.location = native.location;
       if (native.annotations && !tool.annotations) tool.annotations = normalizeCdpAnnotations(native.annotations, declarative);
+      if (frameMatch?.outputSchema != null && tool.outputSchema === undefined) tool.outputSchema = frameMatch.outputSchema;
       if (declarative && tool.source !== "declarative") tool.source = "declarative";
     }
   }
