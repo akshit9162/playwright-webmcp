@@ -12,8 +12,9 @@ import { PAGE_API_SOURCE } from "./page-api.js";
  * first, so the fixture's later evaluations find it ready.
  */
 /**
- * Tracks pending `document.modelContext.waitForToolsUntil()` promises without
- * installing call recording, so `settle()` respects them even when `record: false`.
+ * Tracks pending `waitForToolsUntil()` promises on `window.toolManager` and
+ * `document.modelContext` without installing call recording, so `settle()`
+ * respects them even when `record: false`.
  */
 export const WAIT_TRACKER_SOURCE = String.raw`
 (() => {
@@ -22,22 +23,25 @@ export const WAIT_TRACKER_SOURCE = String.raw`
   if (typeof window.__webmcpPendingToolWaits !== "function") {
     window.__webmcpPendingToolWaits = () => pendingWaits;
   }
-  function installWaitTracker(mc) {
-    if (!mc || mc[marker]) return;
-    Object.defineProperty(mc, marker, { value: true });
-    const orig = typeof mc.waitForToolsUntil === "function" ? mc.waitForToolsUntil.bind(mc) : null;
+  function installWaitTracker(target) {
+    if (!target || target[marker]) return;
+    Object.defineProperty(target, marker, { value: true });
+    const orig = typeof target.waitForToolsUntil === "function" ? target.waitForToolsUntil.bind(target) : null;
     if (!orig) return;
     const done = () => {
       pendingWaits = Math.max(0, pendingWaits - 1);
     };
-    mc.waitForToolsUntil = (promise) => {
+    target.waitForToolsUntil = (promise) => {
       const result = orig(promise);
       pendingWaits++;
       Promise.resolve(promise).then(done, done);
       return result;
     };
   }
-  const tryInstallWait = () => installWaitTracker(document.modelContext);
+  const tryInstallWait = () => {
+    installWaitTracker(window.toolManager);
+    installWaitTracker(document.modelContext);
+  };
   tryInstallWait();
   document.addEventListener("DOMContentLoaded", tryInstallWait, { once: true });
 })();`;
@@ -50,6 +54,25 @@ export const RECORDER_SOURCE =
   const marker = "__webmcpRecorderInstalled";
   const pageApi = window.__webmcpPage;
   const suppressCounts = Object.create(null);
+  const pendingDirect = Object.create(null);
+  Object.defineProperty(window, "__webmcpSuppressOnce", {
+    value(name) {
+      if (!name) return () => {};
+      const token = { consumed: false };
+      (pendingDirect[name] = pendingDirect[name] || []).push(token);
+      return () => {
+        if (token.consumed) return;
+        token.consumed = true;
+        const list = pendingDirect[name];
+        if (list) {
+          const idx = list.indexOf(token);
+          if (idx >= 0) list.splice(idx, 1);
+          if (list.length === 0) delete pendingDirect[name];
+        }
+      };
+    },
+    configurable: true,
+  });
   function report(entry) {
     try {
       const fn = window.__webmcpReport;
@@ -74,6 +97,12 @@ export const RECORDER_SOURCE =
     const wrapped = async function (args, options) {
       const startedAt = Date.now();
       const impl = mocks[name] ? runMock.bind(null, name) : execute;
+      const directList = pendingDirect[name];
+      if (directList && directList.length > 0) {
+        directList.shift().consumed = true;
+        if (directList.length === 0) delete pendingDirect[name];
+        return impl.call(this, args, options);
+      }
       if ((suppressCounts[name] || 0) > 0) return impl.call(this, args, options);
       try {
         const result = await impl.call(this, args, options);
@@ -111,12 +140,13 @@ export const RECORDER_SOURCE =
   function isWrapped(tool) {
     return Boolean(tool && typeof tool.execute === "function");
   }
-  function install(mc) {
-    if (!mc || mc[marker]) return;
-    Object.defineProperty(mc, marker, { value: true });
-    const origRegister = typeof mc.registerTool === "function" ? mc.registerTool.bind(mc) : null;
-    const origExecuteTool = typeof mc.executeTool === "function" ? mc.executeTool.bind(mc) : null;
-    if (origRegister) mc.registerTool = async (tool, options) => {
+  let eventsInstalled = false;
+  function install(target) {
+    if (!target || target[marker]) return;
+    Object.defineProperty(target, marker, { value: true });
+    const origRegister = typeof target.registerTool === "function" ? target.registerTool.bind(target) : null;
+    const origExecuteTool = typeof target.executeTool === "function" ? target.executeTool.bind(target) : null;
+    if (origRegister) target.registerTool = async (tool, options) => {
       const name = tool && tool.name;
       // The timeline hears about a registration when the page makes it, not when registerTool()
       // settles. The browser accepts it at once, but in a child frame under load the promise can take
@@ -145,14 +175,16 @@ export const RECORDER_SOURCE =
       }
       return r;
     };
-    // The browser fires these for every call it mediates, whoever made it.
-    if (typeof mc.addEventListener === "function") {
+    // The browser fires these for every call it mediates, whoever made it. When both window.toolManager
+    // and document.modelContext exist (Chrome 161+), both fire the same events, so listen on one target only.
+    if (!eventsInstalled && typeof target.addEventListener === "function" && ("ontoolactivated" in target || "ontoolcancel" in target)) {
+      eventsInstalled = true;
       for (const [event, type] of [["toolactivated", "activated"], ["toolcancel", "canceled"]]) {
-        mc.addEventListener(event, (e) => report({ kind: "event", type, name: e && e.toolName, at: nowMs(), documentId, isTop, timeOrigin, frameUrl: location.href }));
+        target.addEventListener(event, (e) => report({ kind: "event", type, name: e && e.toolName, at: nowMs(), documentId, isTop, timeOrigin, frameUrl: location.href }));
       }
     }
     if (origExecuteTool) {
-      mc.executeTool = async (tool, args, options) => {
+      target.executeTool = async (tool, args, options) => {
         const fromFixture = Boolean(options && options.__playwrightWebmcp);
         const name = typeof tool === "string" ? tool : tool && tool.name;
         let parsedArgs = args;
@@ -177,9 +209,9 @@ export const RECORDER_SOURCE =
     }
   }
   window.__webmcpInstallMock = async function (name) {
-    if (!pageApi.available()) throw new Error("No modelContext to mock on");
+    if (!pageApi.available()) throw new Error("No WebMCP API to mock on");
     if (!(await pageApi.findTool(name))) throw new Error("No tool named " + name + " to mock");
-    if (!wrappedNames.has(name)) throw new Error("Tool " + name + " cannot be mocked: it was not registered through document.modelContext.registerTool() in this frame");
+    if (!wrappedNames.has(name)) throw new Error("Tool " + name + " cannot be mocked: it was not registered through registerTool() in this frame");
     mocks[name] = true;
   };
   window.__webmcpRestoreMock = async function (name) {
@@ -187,7 +219,10 @@ export const RECORDER_SOURCE =
     delete mocks[name];
     return had;
   };
-  const tryInstall = () => install(document.modelContext);
+  const tryInstall = () => {
+    install(window.toolManager);
+    install(document.modelContext);
+  };
   tryInstall();
   document.addEventListener("DOMContentLoaded", tryInstall, { once: true });
 })();`;

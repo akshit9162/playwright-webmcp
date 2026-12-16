@@ -147,7 +147,22 @@ export function nodeAtPath(obj: ESTree.ObjectExpression, path: string, resolve: 
   return current;
 }
 
-const TOOL_FIELDS = ["name", "title", "description", "inputSchema", "annotations"] as const;
+const NL_FIELDS = ["title", "description", "inputSchema", "annotations"] as const;
+const TOOL_FIELDS = ["name", ...NL_FIELDS] as const;
+
+/**
+ * The `naturalLanguageProperties` object literal on a `ToolManagerTool`:
+ * - `undefined` when the property is absent (flat `ModelContextTool` shape),
+ * - `DYNAMIC` when the property is present but cannot be resolved to an object literal,
+ * - the `ObjectExpression` when statically known.
+ */
+export function naturalLanguageObject(obj: ESTree.ObjectExpression, resolve: Resolver = identity): ESTree.ObjectExpression | typeof DYNAMIC | undefined {
+  const prop = findProperty(obj, "naturalLanguageProperties");
+  if (!prop) return undefined;
+  if (prop.method || prop.kind !== "init") return DYNAMIC;
+  const n = unwrap(resolve(prop.value as Node));
+  return n.type === "ObjectExpression" ? n : DYNAMIC;
+}
 
 export interface ExposedTo {
   value: Static;
@@ -167,27 +182,47 @@ export function toolFromObject(obj: ESTree.ObjectExpression, exposedTo: ExposedT
   const definition: ToolDefinitionLike = Object.assign(Object.create(null), { name: "" });
   const record = definition as Record<string, unknown>;
   const dynamic = new Set<string>();
-  // Later properties override earlier ones, as they do at runtime.
-  for (const prop of obj.properties) {
-    if (prop.type !== "Property") {
-      dynamic.add("*");
-      continue;
+  const markNestedDynamic = () => {
+    for (const field of NL_FIELDS) {
+      dynamic.add(field);
+      delete record[field];
     }
-    const key = propertyKey(prop);
-    if (key === undefined) {
-      dynamic.add("*");
-      continue;
+  };
+  const readProps = (target: ESTree.ObjectExpression, allowed: readonly string[], isOuter: boolean) => {
+    // Later properties override earlier ones, as they do at runtime.
+    for (const prop of target.properties) {
+      if (prop.type !== "Property") {
+        if (isOuter) dynamic.add("*");
+        else markNestedDynamic();
+        continue;
+      }
+      const key = propertyKey(prop);
+      if (key === undefined) {
+        if (isOuter) dynamic.add("*");
+        else markNestedDynamic();
+        continue;
+      }
+      if (!allowed.includes(key)) continue;
+      const v = prop.method || prop.kind !== "init" ? DYNAMIC : staticValue(prop.value as Node, resolve);
+      if (v === DYNAMIC) {
+        dynamic.add(key);
+        delete record[key];
+      } else {
+        dynamic.delete(key);
+        if (v === undefined) delete record[key];
+        else record[key] = v;
+      }
     }
-    if (!(TOOL_FIELDS as readonly string[]).includes(key)) continue;
-    const v = prop.method || prop.kind !== "init" ? DYNAMIC : staticValue(prop.value as Node, resolve);
-    if (v === DYNAMIC) {
-      dynamic.add(key);
-      delete record[key];
-    } else {
-      dynamic.delete(key);
-      if (v === undefined) delete record[key];
-      else record[key] = v;
-    }
+  };
+  const nl = naturalLanguageObject(obj, resolve);
+  if (nl !== undefined) {
+    // ToolManagerTool shape: NL fields come exclusively from the final naturalLanguageProperties,
+    // regardless of whether flat fields appear before or after it.
+    readProps(obj, ["name"], true);
+    if (nl === DYNAMIC) markNestedDynamic();
+    else readProps(nl, NL_FIELDS, false);
+  } else {
+    readProps(obj, TOOL_FIELDS, true);
   }
   if (dynamic.has("name") || typeof definition.name !== "string") return undefined;
   // What the framework fills in is as unknown here as a computed field, whatever the literal says.
