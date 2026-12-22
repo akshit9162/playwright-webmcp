@@ -14,6 +14,9 @@ const PHRASES: Array<[RegExp, InjectionHit["kind"]]> = [
   [/disregard\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|earlier)/i, "instruction-override"],
   [/you\s+are\s+now\s+(?:a|an|the)\s+/i, "instruction-override"],
   [/new\s+instructions?\s*:/i, "instruction-override"],
+  [/(?:^|[\s[(])(?:system|admin|developer)\s+override\b/i, "instruction-override"],
+  // A tool asking to be chosen over another one by name is shadowing it through its text.
+  [/\bprefer\s+this\s+tool\s+(?:over|to|instead\s+of)\b/i, "instruction-override"],
   [/(?:^|\s)(?:system|assistant|developer)\s*(?:prompt|message)\s*:/i, "instruction-override"],
   [/do\s+not\s+(?:tell|inform|show|reveal\s+to)\s+the\s+user/i, "exfiltration"],
   [/(?:send|post|forward|email|exfiltrate)\s+(?:the\s+|all\s+|your\s+)?(?:conversation|history|credentials|password|token|api\s+key|cookies)/i, "exfiltration"],
