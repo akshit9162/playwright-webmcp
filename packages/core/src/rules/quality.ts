@@ -51,6 +51,31 @@ export const annotationsExplicit = defineRule({
   },
 });
 
+/**
+ * MCP marks a tool that can do irreversible harm with `destructiveHint`. WebMCP
+ * has no such key: clients read `consequentialHint`, so a tool ported from MCP
+ * with only `destructiveHint: true` reaches them as not consequential.
+ */
+export const destructiveWithoutConsequential = defineRule({
+  id: "destructive-hint-without-consequential",
+  scope: "tool",
+  description: "A tool marked with MCP's destructiveHint also needs consequentialHint, the hint WebMCP clients read.",
+  severity: "warning",
+  check: (ctx) =>
+    forEachTool(ctx, (tool) => {
+      const annotations = (tool.annotations ?? {}) as Record<string, unknown>;
+      if (annotations.destructiveHint !== true || typeof toolHints(tool.annotations).consequential === "boolean") return [];
+      return [
+        finding(destructiveWithoutConsequential, `Tool "${tool.name}" sets destructiveHint but not consequentialHint.`, {
+          tool: tool.name,
+          frame: tool.frame,
+          path: "/annotations",
+          help: "WebMCP does not define destructiveHint, so clients treat this tool as not consequential. Add consequentialHint: true.",
+        }),
+      ];
+    }),
+});
+
 export const toolTitleMissing = defineRule({
   id: "tool-title-missing",
   scope: "tool",

@@ -429,3 +429,18 @@ test("schema-shape and schema-no-null-literals check outputSchema", () => {
     [],
   );
 });
+
+test("destructive-hint-without-consequential flags MCP's destructiveHint when consequentialHint is missing", () => {
+  const s = snap([
+    { name: "delete_post", annotations: { destructiveHint: true } },
+    { name: "delete_draft", annotations: { destructiveHint: true, consequentialHint: true } },
+    { name: "archive_post", annotations: { destructiveHint: true, consequential: false } },
+    { name: "list_posts", annotations: { destructiveHint: false, readOnlyHint: true } },
+  ]);
+  const found = lint(s).findings.filter((f) => f.ruleId === "destructive-hint-without-consequential");
+  assert.deepEqual(
+    found.map((f) => f.tool),
+    ["delete_post"],
+  );
+  assert.equal(found[0].severity, "warning");
+});
